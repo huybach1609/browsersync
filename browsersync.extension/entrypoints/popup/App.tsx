@@ -3,31 +3,50 @@ import reactLogo from '@/assets/react.svg';
 import wxtLogo from '/wxt.svg';
 import './App.css';
 
+type Note = {
+  id: number;
+  content: string;
+}
 function App() {
-  const [count, setCount] = useState(0);
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [mess, setMess] = useState("");
 
+  const getNotes = async () => {
+    const result = await chrome.storage.local.get("notes");
+
+    if (result.notes) {
+      setNotes(result.notes as Note[]);
+    }
+  };
+  const saveNote = async () => {
+    const newNote = {
+      id: Date.now(),
+      content: mess
+    }
+    const newNotes = [...notes, newNote];
+    await chrome.storage.local.set({
+      notes: newNotes,
+    })
+    setNotes(newNotes);
+    setMess("");
+  }
+  const updateNote = async (id:number, content: string) => {
+    const updatedNotes = notes.map((note) => {
+      note.id === id ? {...note, content: content}: note
+    });
+    await chrome.storage.local.set({
+      notes: updatedNotes
+    });
+    setNotes(updatedNotes as Note[])
+  };
+
+
+  useEffect(() => {
+    getNotes();
+  }, []);
   return (
     <>
-      <div>
-        <a href="https://wxt.dev" target="_blank">
-          <img src={wxtLogo} className="logo" alt="WXT logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <h1>WXT + React</h1>
-      <div className="card">
-        <button onClick={() => setCount((count) => count + 1)}>
-          count is {count}
-        </button>
-        <p>
-          Edit <code>src/App.tsx</code> and save to test HMR
-        </p>
-      </div>
-      <p className="read-the-docs">
-        Click on the WXT and React logos to learn more
-      </p>
+
     </>
   );
 }
