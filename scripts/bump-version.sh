@@ -5,7 +5,7 @@ NEW_VER="$1"
 
 if [ -z "$NEW_VER" ]; then
   CURRENT_VER=$(cat "$(dirname "$0")/../VERSION" 2>/dev/null || echo "0.0.1")
-  echo "Usage: $0 <new_version>"
+  echo "Usage: $0 <new_version> [--build]"
   echo "Current version is: $CURRENT_VER"
   echo "Example: $0 0.0.2"
   exit 1
@@ -35,9 +35,12 @@ if [ -f "$BACKEND_CSPROJ" ]; then
   echo "  [✓] Updated browsersync.backend/BrowserSync.Backend.csproj -> $NEW_VER"
 fi
 
-echo "==> Rebuilding extension with new version..."
-cd "$ROOT_DIR/browsersync.extension"
-bun run build
+# Optional rebuild
+if [ "$2" = "--build" ]; then
+  echo "==> Rebuilding extension with new version..."
+  cd "$ROOT_DIR/browsersync.extension"
+  bun run build
+fi
 
 echo ""
 echo "All components successfully synchronized to version v$NEW_VER!"

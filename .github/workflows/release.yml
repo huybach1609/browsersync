@@ -79,6 +79,8 @@ jobs:
       # -------------------------------------------------------------
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           name: "BrowserSync ${{ steps.vars.outputs.tag }}"
           tag_name: ${{ steps.vars.outputs.tag }}
