@@ -1,0 +1,11 @@
+{
+  "name": "browsersync-workspace",
+  "private": true,
+  "scripts": {
+    "bump": "./scripts/bump-version.sh",
+    "pack": "./scripts/package.sh",
+    "build:ext": "bun run --cwd browsersync.extension build",
+    "build:backend": "dotnet build browsersync.backend --nologo",
+    "build": "bun run build:ext && bun run build:backend"
+  }
+}

@@ -1,0 +1,50 @@
+# ===========================================
+# BrowserSync Root .gitignore
+# ===========================================
+
+# OS & Environment Files
+.DS_Store
+Thumbs.db
+*.env
+*.env.*
+!.env.example
+.env
+
+# Node & Package Managers
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.npm/
+
+# WXT & Web Extension Outputs
+.wxt/
+.output/
+dist/
+stats.html
+stats-*.json
+
+# .NET / C# Build Outputs
+bin/
+obj/
+*.db
+*.db-shm
+*.db-wal
+appsettings.Development.json
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# IDE & Editor Directories
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+.idea/
+*.swp
+*.swo
+
+# AI / Assistant Local Cache
+.codex/
+.impeccable/
