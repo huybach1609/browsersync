@@ -223,7 +223,7 @@ export async function mkcol(url: string, authHeader: string): Promise<void> {
   throw new WebDavHttpError(res.status, formatWebDavHttpError(res.status, 'MKCOL'));
 }
 
-async function ensurePathSegments(
+export async function ensurePathSegments(
   baseUrl: string,
   authHeader: string,
   fullPath: string
@@ -309,7 +309,7 @@ function getAppVersion(): string {
   return '0.0.1';
 }
 
-async function putJson(url: string, authHeader: string, payload: unknown): Promise<void> {
+export async function putJson(url: string, authHeader: string, payload: unknown): Promise<void> {
   const res = await webdavFetch(url, {
     method: 'PUT',
     headers: {
@@ -339,7 +339,7 @@ export async function deleteResource(url: string, authHeader: string): Promise<v
   throw new WebDavHttpError(res.status, formatWebDavHttpError(res.status, 'DELETE'));
 }
 
-async function getJson<T>(url: string, authHeader: string): Promise<T | null> {
+export async function getJson<T>(url: string, authHeader: string): Promise<T | null> {
   const res = await webdavFetch(url, {
     method: 'GET',
     headers: {
@@ -364,7 +364,7 @@ async function getJson<T>(url: string, authHeader: string): Promise<T | null> {
   }
 }
 
-async function mapWithConcurrency<T, R>(
+export async function mapWithConcurrency<T, R>(
   items: T[],
   limit: number,
   worker: (item: T) => Promise<R>

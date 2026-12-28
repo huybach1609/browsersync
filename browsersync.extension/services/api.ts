@@ -1,4 +1,20 @@
-import { AuthResponse, SyncHistoryRequest, SyncHistoryResponse } from './types';
+import {
+  AuthResponse,
+  BookmarkSyncRequest,
+  BookmarkSyncResponse,
+  SyncHistoryRequest,
+  SyncHistoryResponse,
+} from './types';
+
+export class BackendHttpError extends Error {
+  public readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'BackendHttpError';
+    this.status = status;
+  }
+}
 
 function cleanUrl(url: string): string {
   const trimmed = (url || '').trim();
@@ -85,6 +101,36 @@ export async function syncHistoryWithServer(
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
     throw new Error(errData.error || `Đồng bộ thất bại (Mã lỗi: ${res.status})`);
+  }
+
+  return await res.json();
+}
+
+export async function syncBookmarksWithServer(
+  serverUrl: string,
+  token: string,
+  request: BookmarkSyncRequest
+): Promise<BookmarkSyncResponse> {
+  const validUrl = cleanUrl(serverUrl);
+  const res = await fetch(`${validUrl}/api/bookmarks/sync`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${token}`,
+    },
+    body: JSON.stringify(request),
+  });
+
+  if (res.status === 401) {
+    throw new BackendHttpError(401, 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
+  }
+
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new BackendHttpError(
+      res.status,
+      errData.error || `Đồng bộ bookmark thất bại (Mã lỗi: ${res.status})`
+    );
   }
 
   return await res.json();

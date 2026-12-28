@@ -10,6 +10,7 @@ public class AppDbContext : DbContext
     public DbSet<User> Users => Set<User>();
     public DbSet<Device> Devices => Set<Device>();
     public DbSet<HistoryRecord> HistoryRecords => Set<HistoryRecord>();
+    public DbSet<BookmarkRecord> BookmarkRecords => Set<BookmarkRecord>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -30,6 +31,13 @@ public class AppDbContext : DbContext
         {
             entity.HasKey(d => d.Id);
             entity.HasIndex(d => new { d.UserId, d.Id });
+        });
+
+        modelBuilder.Entity<BookmarkRecord>(entity =>
+        {
+            entity.HasIndex(b => new { b.UserId, b.SyncId }).IsUnique();
+            entity.HasIndex(b => new { b.UserId, b.ServerUpdatedAtEpochMs });
+            entity.HasIndex(b => new { b.UserId, b.NormalizedUrl });
         });
     }
 }

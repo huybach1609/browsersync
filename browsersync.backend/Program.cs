@@ -63,6 +63,34 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.EnsureCreated();
+
+    // Idempotent SQLite upgrade for existing databases created before BookmarkRecords existed
+    db.Database.ExecuteSqlRaw(@"
+        CREATE TABLE IF NOT EXISTS ""BookmarkRecords"" (
+            ""Id"" INTEGER NOT NULL CONSTRAINT ""PK_BookmarkRecords"" PRIMARY KEY AUTOINCREMENT,
+            ""UserId"" INTEGER NOT NULL,
+            ""SyncId"" TEXT NOT NULL,
+            ""DeviceId"" TEXT NOT NULL,
+            ""Url"" TEXT NOT NULL,
+            ""NormalizedUrl"" TEXT NOT NULL,
+            ""Title"" TEXT NOT NULL,
+            ""Folder"" TEXT NOT NULL,
+            ""TagsJson"" TEXT NOT NULL,
+            ""Note"" TEXT NOT NULL,
+            ""FaviconUrl"" TEXT NULL,
+            ""CreatedAtEpochMs"" INTEGER NOT NULL,
+            ""UpdatedAtEpochMs"" INTEGER NOT NULL,
+            ""DeletedAtEpochMs"" INTEGER NULL,
+            ""ServerUpdatedAtEpochMs"" INTEGER NOT NULL,
+            CONSTRAINT ""FK_BookmarkRecords_Users_UserId"" FOREIGN KEY (""UserId"") REFERENCES ""Users"" (""Id"") ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ""IX_BookmarkRecords_UserId_SyncId""
+            ON ""BookmarkRecords"" (""UserId"", ""SyncId"");
+        CREATE INDEX IF NOT EXISTS ""IX_BookmarkRecords_UserId_ServerUpdatedAtEpochMs""
+            ON ""BookmarkRecords"" (""UserId"", ""ServerUpdatedAtEpochMs"");
+        CREATE INDEX IF NOT EXISTS ""IX_BookmarkRecords_UserId_NormalizedUrl""
+            ON ""BookmarkRecords"" (""UserId"", ""NormalizedUrl"");
+    ");
 }
 
 var appVersion = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "0.0.1";
@@ -312,6 +340,278 @@ app.MapGet("/api/devices", async (ClaimsPrincipal principal, AppDbContext db) =>
         .ToListAsync();
 
     return Results.Ok(devices);
+}).RequireAuthorization();
+
+// -------------------------------------------------------------
+// Bookmark Sync & Query Endpoints
+// -------------------------------------------------------------
+static BookmarkItemDto MapBookmarkDto(BookmarkRecord record) => new()
+{
+    Id = record.SyncId,
+    Url = record.Url,
+    NormalizedUrl = record.NormalizedUrl,
+    Title = record.Title,
+    Folder = record.Folder,
+    Tags = BookmarkNormalizer.DeserializeTags(record.TagsJson),
+    Note = record.Note,
+    FaviconUrl = record.FaviconUrl,
+    DeviceId = record.DeviceId,
+    CreatedAt = record.CreatedAtEpochMs,
+    UpdatedAt = record.UpdatedAtEpochMs,
+    DeletedAt = record.DeletedAtEpochMs
+};
+
+app.MapPost("/api/bookmarks/sync", async (BookmarkSyncRequest req, ClaimsPrincipal principal, AppDbContext db) =>
+{
+    var userIdStr = principal.FindFirstValue(ClaimTypes.NameIdentifier);
+    if (!int.TryParse(userIdStr, out var userId))
+        return Results.Unauthorized();
+
+    if (string.IsNullOrWhiteSpace(req.DeviceId))
+        return Results.BadRequest(new { error = "DeviceId is required." });
+
+    var nowUtc = DateTime.UtcNow;
+    var nowEpochMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    // 1. Update or create device info
+    var device = await db.Devices.FirstOrDefaultAsync(d => d.Id == req.DeviceId && d.UserId == userId);
+    if (device == null)
+    {
+        device = new Device
+        {
+            Id = req.DeviceId,
+            UserId = userId,
+            DeviceName = string.IsNullOrWhiteSpace(req.DeviceName) ? "Unknown Device" : req.DeviceName.Trim(),
+            CreatedAtUtc = nowUtc,
+            LastActiveAtUtc = nowUtc
+        };
+        db.Devices.Add(device);
+    }
+    else
+    {
+        if (!string.IsNullOrWhiteSpace(req.DeviceName))
+            device.DeviceName = req.DeviceName.Trim();
+        device.LastActiveAtUtc = nowUtc;
+    }
+
+    // 2. Batch-load existing bookmarks and apply deterministic LWW upsert
+    int savedCount = 0;
+    var conflictWinners = new List<BookmarkRecord>();
+
+    if (req.Items != null && req.Items.Count > 0)
+    {
+        var incomingIds = req.Items
+            .Where(i => !string.IsNullOrWhiteSpace(i.Id))
+            .Select(i => i.Id.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        var existingBySyncId = incomingIds.Count > 0
+            ? await db.BookmarkRecords
+                .Where(b => b.UserId == userId && incomingIds.Contains(b.SyncId))
+                .ToDictionaryAsync(b => b.SyncId, StringComparer.Ordinal)
+            : new Dictionary<string, BookmarkRecord>(StringComparer.Ordinal);
+
+        foreach (var item in req.Items)
+        {
+            var syncId = (item.Id ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(syncId))
+                continue;
+
+            var normalizedUrl = BookmarkNormalizer.NormalizeUrl(item.Url);
+            if (normalizedUrl == null)
+                continue;
+
+            var rawUrl = item.Url.Trim();
+            var itemDeviceId = string.IsNullOrWhiteSpace(item.DeviceId) ? req.DeviceId : item.DeviceId.Trim();
+            var createdAt = item.CreatedAt > 0 ? item.CreatedAt : nowEpochMs;
+            var updatedAt = item.UpdatedAt > 0 ? item.UpdatedAt : createdAt;
+            long? deletedAt = item.DeletedAt.HasValue && item.DeletedAt.Value > 0 ? item.DeletedAt.Value : null;
+            var title = string.IsNullOrWhiteSpace(item.Title) ? normalizedUrl : item.Title.Trim();
+            var folder = BookmarkNormalizer.NormalizeFolder(item.Folder);
+            var tagsJson = BookmarkNormalizer.SerializeTags(BookmarkNormalizer.NormalizeTags(item.Tags));
+            var note = item.Note ?? string.Empty;
+            var faviconUrl = string.IsNullOrWhiteSpace(item.FaviconUrl) ? null : item.FaviconUrl.Trim();
+
+            if (!existingBySyncId.TryGetValue(syncId, out var existing))
+            {
+                var record = new BookmarkRecord
+                {
+                    UserId = userId,
+                    SyncId = syncId,
+                    DeviceId = itemDeviceId,
+                    Url = rawUrl,
+                    NormalizedUrl = normalizedUrl,
+                    Title = title,
+                    Folder = folder,
+                    TagsJson = tagsJson,
+                    Note = note,
+                    FaviconUrl = faviconUrl,
+                    CreatedAtEpochMs = createdAt,
+                    UpdatedAtEpochMs = updatedAt,
+                    DeletedAtEpochMs = deletedAt,
+                    ServerUpdatedAtEpochMs = nowEpochMs
+                };
+                db.BookmarkRecords.Add(record);
+                existingBySyncId[syncId] = record;
+                savedCount++;
+            }
+            else if (BookmarkNormalizer.IsIncomingNewer(updatedAt, itemDeviceId, existing.UpdatedAtEpochMs, existing.DeviceId))
+            {
+                existing.DeviceId = itemDeviceId;
+                existing.Url = rawUrl;
+                existing.NormalizedUrl = normalizedUrl;
+                existing.Title = title;
+                existing.Folder = folder;
+                existing.TagsJson = tagsJson;
+                existing.Note = note;
+                existing.FaviconUrl = faviconUrl;
+                existing.CreatedAtEpochMs = Math.Min(existing.CreatedAtEpochMs, createdAt);
+                existing.UpdatedAtEpochMs = updatedAt;
+                existing.DeletedAtEpochMs = deletedAt;
+                existing.ServerUpdatedAtEpochMs = nowEpochMs;
+                savedCount++;
+            }
+            else if (BookmarkNormalizer.IsIncomingNewer(existing.UpdatedAtEpochMs, existing.DeviceId, updatedAt, itemDeviceId))
+            {
+                conflictWinners.Add(existing);
+            }
+        }
+    }
+
+    await db.SaveChangesAsync();
+
+    // 3. Pull incremental updates (limit 500 per batch, keyset cursor on ServerUpdatedAtEpochMs + Id)
+    var lastCursorId = req.LastCursorId ?? 0;
+    var pulledRaw = await db.BookmarkRecords
+        .AsNoTracking()
+        .Where(b => b.UserId == userId &&
+                    (b.ServerUpdatedAtEpochMs > req.LastBookmarkSyncTimestamp ||
+                     (b.ServerUpdatedAtEpochMs == req.LastBookmarkSyncTimestamp && b.Id > lastCursorId)) &&
+                    (req.LastBookmarkSyncTimestamp == 0 || req.IncludeOwnDevice || b.DeviceId != req.DeviceId))
+        .OrderBy(b => b.ServerUpdatedAtEpochMs)
+        .ThenBy(b => b.Id)
+        .Take(501)
+        .ToListAsync();
+
+    var hasMore = pulledRaw.Count > 500;
+    var pulledPage = hasMore ? pulledRaw.Take(500).ToList() : pulledRaw;
+    var responseTimestamp = hasMore ? pulledPage[^1].ServerUpdatedAtEpochMs : nowEpochMs;
+    long? nextCursorId = hasMore ? pulledPage[^1].Id : null;
+
+    var pulledIds = new HashSet<string>(pulledPage.Select(b => b.SyncId), StringComparer.Ordinal);
+    var pulledDtos = pulledPage.Select(MapBookmarkDto).ToList();
+
+    foreach (var winner in conflictWinners)
+    {
+        if (pulledIds.Add(winner.SyncId))
+        {
+            pulledDtos.Add(MapBookmarkDto(winner));
+        }
+    }
+
+    return Results.Ok(new BookmarkSyncResponse
+    {
+        ServerTimestamp = responseTimestamp,
+        NextCursorId = nextCursorId,
+        SavedCount = savedCount,
+        PulledItems = pulledDtos,
+        HasMore = hasMore
+    });
+}).RequireAuthorization();
+
+app.MapGet("/api/bookmarks", async (
+    ClaimsPrincipal principal,
+    AppDbContext db,
+    int page = 1,
+    int pageSize = 50,
+    string? search = null,
+    string? folder = null,
+    string? tag = null,
+    bool includeDeleted = false) =>
+{
+    var userIdStr = principal.FindFirstValue(ClaimTypes.NameIdentifier);
+    if (!int.TryParse(userIdStr, out var userId))
+        return Results.Unauthorized();
+
+    page = Math.Max(1, page);
+    pageSize = Math.Clamp(pageSize, 1, 200);
+
+    var query = db.BookmarkRecords.AsNoTracking().Where(b => b.UserId == userId);
+
+    if (!includeDeleted)
+    {
+        query = query.Where(b => b.DeletedAtEpochMs == null);
+    }
+
+    if (!string.IsNullOrWhiteSpace(folder))
+    {
+        var rawFolder = folder.Trim();
+        if (rawFolder == "__uncategorized__")
+        {
+            query = query.Where(b => b.Folder == string.Empty);
+        }
+        else
+        {
+            var normFolder = BookmarkNormalizer.NormalizeFolder(rawFolder);
+            if (!string.IsNullOrEmpty(normFolder))
+            {
+                var prefix = normFolder + "/";
+                query = query.Where(b => b.Folder == normFolder || b.Folder.StartsWith(prefix));
+            }
+        }
+    }
+
+    if (!string.IsNullOrWhiteSpace(search))
+    {
+        var s = search.Trim();
+        query = query.Where(b =>
+            b.Title.Contains(s) ||
+            b.Url.Contains(s) ||
+            b.Note.Contains(s) ||
+            b.TagsJson.Contains(s));
+    }
+
+    var normTag = string.IsNullOrWhiteSpace(tag) ? null : tag.Trim().ToLowerInvariant();
+    if (normTag != null)
+    {
+        var candidates = await query
+            .OrderByDescending(b => b.UpdatedAtEpochMs)
+            .ToListAsync();
+
+        var filtered = candidates
+            .Where(b => BookmarkNormalizer.DeserializeTags(b.TagsJson).Contains(normTag, StringComparer.Ordinal))
+            .ToList();
+
+        var paged = filtered
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .Select(MapBookmarkDto)
+            .ToList();
+
+        return Results.Ok(new BookmarkQueryResponse
+        {
+            TotalCount = filtered.Count,
+            Page = page,
+            PageSize = pageSize,
+            Items = paged
+        });
+    }
+
+    var totalCount = await query.CountAsync();
+    var records = await query
+        .OrderByDescending(b => b.UpdatedAtEpochMs)
+        .Skip((page - 1) * pageSize)
+        .Take(pageSize)
+        .ToListAsync();
+
+    return Results.Ok(new BookmarkQueryResponse
+    {
+        TotalCount = totalCount,
+        Page = page,
+        PageSize = pageSize,
+        Items = records.Select(MapBookmarkDto).ToList()
+    });
 }).RequireAuthorization();
 
 app.Run();

@@ -144,6 +144,9 @@ class RealHttpTestServer {
             pulledItems,
           });
         }
+        if (path.startsWith('/api/')) {
+          return new Response('Not Found', { status: 404 });
+        }
 
         // WebDAV Auth check
         if (req.headers.get('Authorization') !== expectedAuth) {

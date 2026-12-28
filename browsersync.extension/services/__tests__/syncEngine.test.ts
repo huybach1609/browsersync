@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { echoPreventer } from '../echoPreventer';
 import {
+  deleteBookmarkAction,
   executeSync,
   handleTestWebDavConnection,
+  quickSaveBookmark,
   resetAndSync,
   resetSyncLockForTest,
+  restoreBookmarkAction,
 } from '../syncEngine';
 import { resetWebDavSessionCacheForTest } from '../webdav';
+import { resetWebDavBookmarksSessionCacheForTest } from '../webdavBookmarks';
 
 function createChromeMock() {
   const store: Record<string, unknown> = {};
@@ -65,6 +69,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   (globalThis as any).chrome = originalChrome;
   resetWebDavSessionCacheForTest();
+  resetWebDavBookmarksSessionCacheForTest();
 });
 
 describe('syncEngine', () => {
@@ -101,7 +106,14 @@ describe('syncEngine', () => {
     ];
     chromeMock.store['browsersync_last_sync_timestamp'] = 500;
 
-    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/bookmarks/sync')) {
+        return new Response(
+          JSON.stringify({ serverTimestamp: 2000, savedCount: 0, pulledItems: [], hasMore: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       const body = JSON.parse(String(init?.body || '{}'));
       expect(body.items).toHaveLength(1);
       expect(body.items[0].url).toBe('https://example.com/local');
@@ -334,8 +346,15 @@ describe('syncEngine', () => {
       { url: 'https://initial.example.com', title: 'Initial', visitTime: 1000 },
     ];
 
-    globalThis.fetch = (async () => {
-      // Simulate user visiting a new URL while sync fetch is in-flight (storage.set writes a new array)
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/bookmarks/sync')) {
+        return new Response(
+          JSON.stringify({ serverTimestamp: 3000, savedCount: 0, pulledItems: [], hasMore: false }),
+          { status: 200 }
+        );
+      }
+      // Simulate user visiting a new URL while history sync fetch is in-flight (storage.set writes a new array)
       const current = chromeMock.store['browsersync_pending_queue'] as any[];
       chromeMock.store['browsersync_pending_queue'] = [
         ...current,
@@ -356,5 +375,285 @@ describe('syncEngine', () => {
     expect(chromeMock.store['browsersync_pending_queue']).toEqual([
       { url: 'https://inflight.example.com', title: 'InFlight', visitTime: 2000 },
     ]);
+  });
+
+  it('syncs bookmarks in backend mode, acks pending ops, and merges pulled bookmarks', async () => {
+    chromeMock.store['browsersync_settings'] = {
+      syncMode: 'backend',
+      serverUrl: 'http://localhost:5000',
+      token: 'jwt-abc',
+      deviceId: 'dev-a',
+      deviceName: 'Dev A',
+    };
+    await quickSaveBookmark(
+      { url: 'https://local.example.com/bm', title: 'Local BM', folder: 'Dev' },
+      { triggerSync: false }
+    );
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/history/sync')) {
+        return new Response(
+          JSON.stringify({ serverTimestamp: 2000, savedCount: 0, pulledItems: [] }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/bookmarks/sync')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        expect(body.items).toHaveLength(1);
+        expect(body.items[0].url).toBe('https://local.example.com/bm');
+        return new Response(
+          JSON.stringify({
+            serverTimestamp: 3500,
+            savedCount: 1,
+            hasMore: false,
+            pulledItems: [
+              {
+                id: 'remote-bm-1',
+                url: 'https://remote.example.com/bm',
+                normalizedUrl: 'https://remote.example.com/bm',
+                title: 'Remote BM',
+                folder: 'Work',
+                tags: ['sync'],
+                note: 'From B',
+                deviceId: 'dev-b',
+                createdAt: 1000,
+                updatedAt: 3000,
+                deletedAt: null,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const result = await executeSync();
+    expect(result.success).toBe(true);
+    expect(chromeMock.store['browsersync_bookmark_pending_ops']).toEqual({});
+    expect(chromeMock.store['browsersync_bookmark_last_sync']).toBe(3500);
+    const bookmarks = chromeMock.store['browsersync_bookmarks'] as Record<string, any>;
+    expect(bookmarks['remote-bm-1']?.title).toBe('Remote BM');
+  });
+
+  it('treats 404 on /api/bookmarks/sync as non-fatal so history sync succeeds and pending ops remain', async () => {
+    chromeMock.store['browsersync_settings'] = {
+      syncMode: 'backend',
+      serverUrl: 'http://localhost:5000',
+      token: 'jwt-abc',
+      deviceId: 'dev-a',
+      deviceName: 'Dev A',
+    };
+    const saved = await quickSaveBookmark(
+      { url: 'https://keep-pending.example.com', title: 'Keep Pending' },
+      { triggerSync: false }
+    );
+    expect(saved.success).toBe(true);
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/history/sync')) {
+        return new Response(
+          JSON.stringify({ serverTimestamp: 2000, savedCount: 0, pulledItems: [] }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/bookmarks/sync')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const result = await executeSync();
+    expect(result.success).toBe(true);
+    const pendingOps = chromeMock.store['browsersync_bookmark_pending_ops'] as Record<string, number>;
+    expect(Object.keys(pendingOps)).toHaveLength(1);
+  });
+
+  it('syncs bookmarks in webdav mode alongside history and persists bookmark cursors', async () => {
+    chromeMock.store['browsersync_settings'] = {
+      syncMode: 'webdav',
+      webdav: {
+        url: 'https://dav.example.com/dav',
+        username: 'alice',
+        password: 'secret',
+        syncPath: '/browsersync',
+      },
+      deviceId: 'dev-a',
+      deviceName: 'Dev A',
+    };
+    await quickSaveBookmark(
+      { url: 'https://local-dav.example.com', title: 'Local DAV' },
+      { triggerSync: false }
+    );
+
+    const putUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (method === 'MKCOL') return new Response('', { status: 201 });
+      if (method === 'PUT') {
+        putUrls.push(url);
+        return new Response('', { status: 201 });
+      }
+      if (method === 'PROPFIND' && url.endsWith('/browsersync/devices')) {
+        return new Response(
+          `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">
+            <d:response><d:href>/dav/browsersync/devices/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+            <d:response><d:href>/dav/browsersync/devices/dev-b/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+          </d:multistatus>`,
+          { status: 207 }
+        );
+      }
+      if (method === 'PROPFIND' && url.endsWith('/browsersync/devices/dev-b/deltas')) {
+        return new Response('', { status: 404 });
+      }
+      if (method === 'PROPFIND' && url.endsWith('/browsersync/devices/dev-b/bookmarks')) {
+        return new Response(
+          `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">
+            <d:response><d:href>/dav/browsersync/devices/dev-b/bookmarks/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+            <d:response><d:href>/dav/browsersync/devices/dev-b/bookmarks/ops_7000.json</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
+          </d:multistatus>`,
+          { status: 207 }
+        );
+      }
+      if (method === 'GET' && url.endsWith('/snapshot_latest.json')) {
+        return new Response('', { status: 404 });
+      }
+      if (method === 'GET' && url.endsWith('/bookmarks/ops_7000.json')) {
+        return new Response(
+          JSON.stringify({
+            deviceId: 'dev-b',
+            timestamp: 7000,
+            items: [
+              {
+                id: 'dav-bm-b',
+                url: 'https://remote-dav.example.com',
+                normalizedUrl: 'https://remote-dav.example.com/',
+                title: 'Remote DAV',
+                folder: 'Read',
+                tags: ['dav'],
+                note: '',
+                deviceId: 'dev-b',
+                createdAt: 6500,
+                updatedAt: 7000,
+                deletedAt: null,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const result = await executeSync();
+    expect(result.success).toBe(true);
+    expect(putUrls.some((u) => u.includes('/devices/dev-a/bookmarks/ops_'))).toBe(true);
+    expect(chromeMock.store['browsersync_bookmark_pending_ops']).toEqual({});
+    expect(chromeMock.store['browsersync_webdav_bookmark_cursors']).toEqual({ 'dev-b': 7000 });
+    expect((chromeMock.store['browsersync_bookmarks'] as Record<string, any>)['dav-bm-b']?.title).toBe(
+      'Remote DAV'
+    );
+  });
+
+  it('resetAndSync clears bookmark sync timestamp and webdav bookmark cursors', async () => {
+    chromeMock.store['browsersync_last_sync_timestamp'] = 9999;
+    chromeMock.store['browsersync_webdav_cursors'] = { 'dev-b': 5000 };
+    chromeMock.store['browsersync_bookmark_last_sync'] = 8888;
+    chromeMock.store['browsersync_webdav_bookmark_cursors'] = { 'dev-b': 6000 };
+    chromeMock.store['browsersync_settings'] = {
+      syncMode: 'backend',
+      serverUrl: 'http://localhost:5000',
+      token: null,
+      deviceId: 'dev-a',
+      deviceName: 'Dev A',
+    };
+
+    await resetAndSync();
+    expect(chromeMock.store['browsersync_bookmark_last_sync']).toBe(0);
+    expect(chromeMock.store['browsersync_webdav_bookmark_cursors']).toEqual({});
+  });
+
+  it('quickSaveBookmark, deleteBookmarkAction, and restoreBookmarkAction work offline and reject internal URLs', async () => {
+    chromeMock.store['browsersync_settings'] = {
+      syncMode: 'backend',
+      serverUrl: 'http://localhost:5000',
+      token: null,
+      deviceId: 'dev-a',
+      deviceName: 'Dev A',
+    };
+
+    const invalid = await quickSaveBookmark({ url: 'chrome://settings', title: 'Settings' });
+    expect(invalid.success).toBe(false);
+
+    const saved = await quickSaveBookmark({
+      url: 'https://offline.example.com/page',
+      title: 'Offline Page',
+      folder: 'Docs',
+      tags: ['offline'],
+    });
+    expect(saved.success).toBe(true);
+    expect(saved.bookmark?.id).toBeDefined();
+
+    const deleted = await deleteBookmarkAction(saved.bookmark!.id);
+    expect(deleted.success).toBe(true);
+    expect(deleted.bookmark?.deletedAt).toBeTruthy();
+
+    const restored = await restoreBookmarkAction(saved.bookmark!.id);
+    expect(restored.success).toBe(true);
+    expect(restored.bookmark?.deletedAt).toBeNull();
+  });
+
+  it('still injects pulled history URLs even if bookmark sync fails with 500', async () => {
+    chromeMock.store['browsersync_settings'] = {
+      syncMode: 'backend',
+      serverUrl: 'http://localhost:5000',
+      token: 'jwt-abc',
+      deviceId: 'dev-a',
+      deviceName: 'Dev A',
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/history/sync')) {
+        return new Response(
+          JSON.stringify({
+            serverTimestamp: 2000,
+            savedCount: 0,
+            pulledItems: [
+              {
+                url: 'https://history-safe.example.com',
+                title: 'Safe',
+                visitTime: 1500,
+                deviceId: 'dev-b',
+                createdAt: 1500,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/bookmarks/sync')) {
+        return new Response(JSON.stringify({ error: 'Server error' }), { status: 500 });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const errSpy = (() => {
+      const orig = console.error;
+      console.error = () => {};
+      return () => {
+        console.error = orig;
+      };
+    })();
+    const result = await executeSync();
+    errSpy();
+
+    expect(result.success).toBe(false);
+    expect(chromeMock.addedUrls).toEqual(['https://history-safe.example.com']);
+    expect(chromeMock.store['browsersync_last_sync_timestamp']).toBe(2000);
   });
 });

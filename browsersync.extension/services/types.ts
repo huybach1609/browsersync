@@ -93,3 +93,49 @@ export interface AuthResponse {
   username: string;
   userId: number;
 }
+
+export interface BookmarkItem {
+  id: string;
+  url: string;
+  normalizedUrl: string;
+  title: string;
+  folder: string;
+  tags: string[];
+  note: string;
+  faviconUrl?: string;
+  deviceId: string;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt?: number | null;
+}
+
+export interface BookmarkSyncRequest {
+  deviceId: string;
+  deviceName: string;
+  lastBookmarkSyncTimestamp: number;
+  lastCursorId?: number;
+  includeOwnDevice?: boolean;
+  items: BookmarkItem[];
+}
+
+export interface BookmarkSyncResponse {
+  serverTimestamp: number;
+  nextCursorId?: number | null;
+  savedCount: number;
+  pulledItems: BookmarkItem[];
+  hasMore?: boolean;
+}
+
+export interface WebDavBookmarkPayload {
+  deviceId: string;
+  deviceName?: string;
+  timestamp: number;
+  items: BookmarkItem[];
+}
+
+export interface WebDavBookmarkSyncResult {
+  serverTimestamp: number;
+  savedCount: number;
+  pulledItems: BookmarkItem[];
+  nextCursors: WebDavDeviceCursors;
+}

@@ -1,6 +1,5 @@
 import { useEffect, useState, useCallback, useTransition, useRef } from 'react';
 import './App.css';
-import { SyncMode, SyncSettings, WebDavSettings, WebDavTestResult } from '@/services/types';
 import {
   clearWebDavCursors,
   getLastSyncTimestamp,
@@ -11,6 +10,22 @@ import {
   saveSettings,
   setLastSyncTimestamp,
 } from '@/services/storage';
+import {
+  BookmarkItem,
+  SyncMode,
+  SyncSettings,
+  WebDavSettings,
+  WebDavTestResult,
+} from '@/services/types';
+import {
+  clearWebDavBookmarkCursors,
+  extractHostname,
+  findActiveBookmarkByUrl,
+  getAllBookmarks,
+  getChromeFaviconUrl,
+  getPendingBookmarkOps,
+  normalizeBookmarkUrl,
+} from '@/services/bookmarkStorage';
 import { checkHealth, loginUser, registerUser } from '@/services/api';
 import {
   Language,
@@ -34,6 +49,14 @@ import {
   RotateCcw,
   Cloud,
   Wifi,
+  PanelRightOpen,
+  Bookmark,
+  BookmarkPlus,
+  BookmarkCheck,
+  SlidersHorizontal,
+  Pencil,
+  Trash2,
+  Globe,
 } from 'lucide-react';
 
 function getWebDavHostname(rawUrl: string): string {
@@ -67,10 +90,28 @@ export default function App() {
   const [webdavSyncPath, setWebdavSyncPath] = useState('/browsersync');
   const [isTestingWebdav, setIsTestingWebdav] = useState(false);
 
+  // Bookmark Quick-Save states
+  const [currentTab, setCurrentTab] = useState<{
+    url: string;
+    title: string;
+    windowId?: number;
+  } | null>(null);
+  const [currentBookmark, setCurrentBookmark] = useState<BookmarkItem | null>(null);
+  const [bookmarkCount, setBookmarkCount] = useState(0);
+  const [bookmarkPendingCount, setBookmarkPendingCount] = useState(0);
+  const [isBookmarkFormOpen, setIsBookmarkFormOpen] = useState(false);
+  const [isSavingBookmark, setIsSavingBookmark] = useState(false);
+  const [faviconFailed, setFaviconFailed] = useState(false);
+  const [bmTitle, setBmTitle] = useState('');
+  const [bmFolder, setBmFolder] = useState('');
+  const [bmTags, setBmTags] = useState('');
+  const [bmNote, setBmNote] = useState('');
+
   // UI Tabs for logged in view: 'status' | 'settings'
   const [activeTab, setActiveTab] = useState<'status' | 'settings'>('status');
   const [, startTransition] = useTransition();
   const healthCheckSeqRef = useRef(0);
+  const currentTabUrlRef = useRef<string | undefined>(undefined);
 
   const t = useCallback(
     (key: TranslationKey, params?: Record<string, string | number>) => {
@@ -105,15 +146,39 @@ export default function App() {
     );
   }, []);
 
+  const refreshBookmarkState = useCallback(async (tabUrl?: string) => {
+    const [allBookmarks, pendingOps, matched] = await Promise.all([
+      getAllBookmarks(),
+      getPendingBookmarkOps(),
+      tabUrl ? findActiveBookmarkByUrl(tabUrl) : Promise.resolve(null),
+    ]);
+    setBookmarkCount(allBookmarks.length);
+    setBookmarkPendingCount(Object.keys(pendingOps).length);
+    setCurrentBookmark(matched);
+  }, []);
+
   const loadAll = useCallback(
     async (options?: { showStoredError?: boolean }) => {
-      const [s, queue, lastSync, storedLang, statusData] = await Promise.all([
+      const [s, queue, lastSync, storedLang, statusData, tabs] = await Promise.all([
         getSettings(),
         getPendingQueue(),
         getLastSyncTimestamp(),
         getStoredLanguage(),
         chrome.storage.local.get('browsersync_status'),
+        chrome.tabs?.query
+          ? chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [])
+          : Promise.resolve([]),
       ]);
+
+      const activeTab = tabs[0];
+      const tabInfo = activeTab
+        ? {
+            url: activeTab.url || '',
+            title: activeTab.title || '',
+            windowId: activeTab.windowId,
+          }
+        : null;
+      currentTabUrlRef.current = tabInfo?.url;
 
       const storedStatus = statusData?.browsersync_status as
         | { isSyncing?: boolean; lastSyncStatus?: string; lastError?: string }
@@ -132,6 +197,8 @@ export default function App() {
         setLastSyncTime(lastSync);
         setLanguage(storedLang);
         setIsSyncing(Boolean(storedStatus?.isSyncing));
+        setCurrentTab(tabInfo);
+        setFaviconFailed(false);
         if (
           options?.showStoredError &&
           storedStatus?.lastSyncStatus === 'error' &&
@@ -140,6 +207,8 @@ export default function App() {
           setStatusMsg({ type: 'error', text: String(storedStatus.lastError) });
         }
       });
+
+      await refreshBookmarkState(tabInfo?.url);
 
       setServerOnline(null);
       if (s.syncMode === 'webdav') {
@@ -150,7 +219,7 @@ export default function App() {
         checkBackendHealth(s.serverUrl);
       }
     },
-    [checkBackendHealth, checkWebDavHealth]
+    [checkBackendHealth, checkWebDavHealth, refreshBookmarkState]
   );
 
   useEffect(() => {
@@ -176,11 +245,14 @@ export default function App() {
           setLanguage(newLang);
         }
       }
+      if (changes.browsersync_bookmarks || changes.browsersync_bookmark_pending_ops) {
+        void refreshBookmarkState(currentTabUrlRef.current);
+      }
     };
 
     chrome.storage.onChanged.addListener(listener);
     return () => chrome.storage.onChanged.removeListener(listener);
-  }, [loadAll]);
+  }, [loadAll, refreshBookmarkState]);
 
   const buildWebDavCandidate = (): WebDavSettings => ({
     url: webdavUrl.trim(),
@@ -244,7 +316,11 @@ export default function App() {
     const prevUrl = settings.webdav.url.trim();
     const prevPath = settings.webdav.syncPath.trim() || '/browsersync';
     if (prevUrl !== candidate.url || prevPath !== candidate.syncPath) {
-      await Promise.all([clearWebDavCursors(), setLastSyncTimestamp(0)]);
+      await Promise.all([
+        clearWebDavCursors(),
+        clearWebDavBookmarkCursors(),
+        setLastSyncTimestamp(0),
+      ]);
     }
   };
 
@@ -417,6 +493,130 @@ export default function App() {
     });
   };
 
+  const handleOpenSidePanel = () => {
+    if (!chrome.sidePanel?.open) return;
+    if (currentTab?.windowId !== undefined) {
+      void chrome.sidePanel.open({ windowId: currentTab.windowId }).catch((err) => {
+        console.warn('[SidePanel] Failed to open:', err);
+      });
+      return;
+    }
+    chrome.windows?.getCurrent?.((win) => {
+      if (win?.id !== undefined) {
+        void chrome.sidePanel.open({ windowId: win.id }).catch((err) => {
+          console.warn('[SidePanel] Failed to open:', err);
+        });
+      }
+    });
+  };
+
+  const openBookmarkForm = () => {
+    setBmTitle(currentBookmark?.title || currentTab?.title || '');
+    setBmFolder(currentBookmark?.folder || '');
+    setBmTags(currentBookmark?.tags.join(', ') || '');
+    setBmNote(currentBookmark?.note || '');
+    setIsBookmarkFormOpen(true);
+  };
+
+  const handleQuickSaveBookmark = () => {
+    if (!currentTab?.url) return;
+    setIsSavingBookmark(true);
+    setStatusMsg(null);
+
+    chrome.runtime.sendMessage(
+      {
+        type: 'SAVE_BOOKMARK',
+        flashBadge: true,
+        bookmark: {
+          url: currentTab.url,
+          title: currentTab.title || currentTab.url,
+        },
+      },
+      (res) => {
+        setIsSavingBookmark(false);
+        if (chrome.runtime.lastError || !res?.success) {
+          setStatusMsg({
+            type: 'error',
+            text: res?.message || chrome.runtime.lastError?.message || t('bookmarkSaveFailed'),
+          });
+          return;
+        }
+        setCurrentBookmark(res.bookmark ?? null);
+        setStatusMsg({ type: 'success', text: t('bookmarkSavedSuccess') });
+        void refreshBookmarkState(currentTab.url);
+      }
+    );
+  };
+
+  const handleSaveBookmarkDetails = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentTab?.url) return;
+    setIsSavingBookmark(true);
+    setStatusMsg(null);
+
+    const parsedTags = bmTags
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    chrome.runtime.sendMessage(
+      {
+        type: 'SAVE_BOOKMARK',
+        flashBadge: true,
+        bookmark: {
+          id: currentBookmark?.id,
+          url: currentTab.url,
+          title: bmTitle.trim() || currentTab.title || currentTab.url,
+          folder: bmFolder,
+          tags: parsedTags,
+          note: bmNote,
+        },
+      },
+      (res) => {
+        setIsSavingBookmark(false);
+        if (chrome.runtime.lastError || !res?.success) {
+          setStatusMsg({
+            type: 'error',
+            text: res?.message || chrome.runtime.lastError?.message || t('bookmarkSaveFailed'),
+          });
+          return;
+        }
+        const wasUpdate = Boolean(currentBookmark);
+        setCurrentBookmark(res.bookmark ?? null);
+        setIsBookmarkFormOpen(false);
+        setStatusMsg({
+          type: 'success',
+          text: wasUpdate ? t('bookmarkUpdatedSuccess') : t('bookmarkSavedSuccess'),
+        });
+        void refreshBookmarkState(currentTab.url);
+      }
+    );
+  };
+
+  const handleDeleteCurrentBookmark = () => {
+    if (!currentBookmark) return;
+    setIsSavingBookmark(true);
+    setStatusMsg(null);
+
+    chrome.runtime.sendMessage(
+      { type: 'DELETE_BOOKMARK', id: currentBookmark.id },
+      (res) => {
+        setIsSavingBookmark(false);
+        if (chrome.runtime.lastError || !res?.success) {
+          setStatusMsg({
+            type: 'error',
+            text: res?.message || chrome.runtime.lastError?.message || t('bookmarkSaveFailed'),
+          });
+          return;
+        }
+        setCurrentBookmark(null);
+        setIsBookmarkFormOpen(false);
+        setStatusMsg({ type: 'success', text: t('bookmarkDeletedSuccess') });
+        void refreshBookmarkState(currentTab?.url);
+      }
+    );
+  };
+
   const formatTimestamp = (ts: number) => {
     if (!ts || ts === 0) return t('neverSynced');
     const locale = language === 'vi' ? 'vi-VN' : 'en-US';
@@ -434,6 +634,9 @@ export default function App() {
   const isConnected =
     settings.syncMode === 'webdav' ? isWebDavConfigured(settings) : Boolean(settings.token);
 
+  const validCurrentUrl = currentTab?.url ? normalizeBookmarkUrl(currentTab.url) : null;
+  const currentFavicon = validCurrentUrl ? getChromeFaviconUrl(validCurrentUrl, 32) : '';
+
   return (
     <div className="popup-container">
       {/* Header */}
@@ -442,16 +645,26 @@ export default function App() {
           <span className="header-title">{t('appName')}</span>
           <span className="header-badge">v{chrome.runtime?.getManifest?.()?.version || '0.0.1'}</span>
         </div>
-        {isConnected ? (
+        <div className="header-actions">
           <button
-            className="btn-icon-logout"
-            onClick={handleDisconnect}
-            title={settings.syncMode === 'webdav' ? t('disconnectButton') : t('logoutButton')}
+            type="button"
+            className="btn-icon-header"
+            onClick={handleOpenSidePanel}
+            title={t('openBookmarksPanel')}
           >
-            <LogOut size={13} strokeWidth={1.75} />
-            <span>{settings.syncMode === 'webdav' ? t('disconnectButton') : t('logoutButton')}</span>
+            <PanelRightOpen size={14} strokeWidth={1.75} />
           </button>
-        ) : null}
+          {isConnected ? (
+            <button
+              className="btn-icon-logout"
+              onClick={handleDisconnect}
+              title={settings.syncMode === 'webdav' ? t('disconnectButton') : t('logoutButton')}
+            >
+              <LogOut size={13} strokeWidth={1.75} />
+              <span>{settings.syncMode === 'webdav' ? t('disconnectButton') : t('logoutButton')}</span>
+            </button>
+          ) : null}
+        </div>
       </header>
 
       {statusMsg ? (
@@ -464,6 +677,142 @@ export default function App() {
           <span>{statusMsg.text}</span>
         </div>
       ) : null}
+
+      {/* Quick-Save Current Page Card (works offline & unconfigured) */}
+      <section className="quick-save-card">
+        {!validCurrentUrl ? (
+          <div className="quick-save-disabled">
+            <Bookmark size={14} strokeWidth={1.75} />
+            <span>{t('bookmarkInternalPage')}</span>
+          </div>
+        ) : (
+          <>
+            <div className="quick-save-top">
+              <div className="quick-save-page">
+                {currentFavicon && !faviconFailed ? (
+                  <img
+                    src={currentFavicon}
+                    alt=""
+                    width={16}
+                    height={16}
+                    className="quick-save-favicon"
+                    onError={() => setFaviconFailed(true)}
+                  />
+                ) : (
+                  <Globe size={15} strokeWidth={1.75} className="quick-save-favicon-fallback" />
+                )}
+                <div className="quick-save-meta">
+                  <div className="quick-save-title" title={currentBookmark?.title || currentTab?.title}>
+                    {currentBookmark?.title || currentTab?.title || validCurrentUrl}
+                  </div>
+                  <div className="quick-save-host">{extractHostname(validCurrentUrl)}</div>
+                </div>
+              </div>
+              {currentBookmark ? (
+                <span className="bookmark-saved-badge">
+                  <BookmarkCheck size={12} strokeWidth={2} />
+                  <span>{t('bookmarkSavedBadge')}</span>
+                </span>
+              ) : null}
+            </div>
+
+            {!isBookmarkFormOpen ? (
+              <div className="quick-save-actions">
+                {currentBookmark ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-compact"
+                      onClick={openBookmarkForm}
+                      disabled={isSavingBookmark}
+                    >
+                      <Pencil size={12} strokeWidth={1.75} />
+                      <span>{t('bookmarkEdit')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-compact btn-danger-subtle"
+                      onClick={handleDeleteCurrentBookmark}
+                      disabled={isSavingBookmark}
+                    >
+                      <Trash2 size={12} strokeWidth={1.75} />
+                      <span>{t('bookmarkDelete')}</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-compact"
+                      onClick={handleQuickSaveBookmark}
+                      disabled={isSavingBookmark}
+                    >
+                      <BookmarkPlus size={13} strokeWidth={1.75} />
+                      <span>{t('saveBookmark')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-compact btn-compact-icon"
+                      onClick={openBookmarkForm}
+                      disabled={isSavingBookmark}
+                      title={t('bookmarkDetails')}
+                    >
+                      <SlidersHorizontal size={13} strokeWidth={1.75} />
+                      <span>{t('bookmarkDetails')}</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            ) : (
+              <form onSubmit={handleSaveBookmarkDetails} className="quick-save-form">
+                <input
+                  className="form-input form-input-compact"
+                  value={bmTitle}
+                  onChange={(e) => setBmTitle(e.target.value)}
+                  placeholder={t('bookmarkTitlePlaceholder')}
+                />
+                <div className="quick-save-form-row">
+                  <input
+                    className="form-input form-input-compact"
+                    value={bmFolder}
+                    onChange={(e) => setBmFolder(e.target.value)}
+                    placeholder={t('bookmarkFolderPlaceholder')}
+                  />
+                  <input
+                    className="form-input form-input-compact"
+                    value={bmTags}
+                    onChange={(e) => setBmTags(e.target.value)}
+                    placeholder={t('bookmarkTagsPlaceholder')}
+                  />
+                </div>
+                <input
+                  className="form-input form-input-compact"
+                  value={bmNote}
+                  onChange={(e) => setBmNote(e.target.value)}
+                  placeholder={t('bookmarkNotePlaceholder')}
+                />
+                <div className="quick-save-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-compact"
+                    onClick={() => setIsBookmarkFormOpen(false)}
+                    disabled={isSavingBookmark}
+                  >
+                    {t('bookmarkCancel')}
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-compact"
+                    disabled={isSavingBookmark}
+                  >
+                    {t('bookmarkSaveChanges')}
+                  </button>
+                </div>
+              </form>
+            )}
+          </>
+        )}
+      </section>
 
       {!isConnected ? (
         <>
@@ -740,6 +1089,21 @@ export default function App() {
                   </span>
                   <span className="status-val">
                     {pendingCount} {t('items')}
+                  </span>
+                </div>
+
+                <div className="status-row">
+                  <span className="status-label">
+                    <Bookmark size={14} strokeWidth={1.75} />
+                    <span>{t('bookmarks')}</span>
+                  </span>
+                  <span className="status-val">
+                    {bookmarkCount} {t('items')}
+                    {bookmarkPendingCount > 0 ? (
+                      <span className="status-subtext">
+                        ({t('bookmarkPendingSuffix', { count: bookmarkPendingCount })})
+                      </span>
+                    ) : null}
                   </span>
                 </div>
               </div>
