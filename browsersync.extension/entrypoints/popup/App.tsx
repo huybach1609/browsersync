@@ -1,11 +1,15 @@
-import { useEffect, useState, useCallback, useTransition } from 'react';
+import { useEffect, useState, useCallback, useTransition, useRef } from 'react';
 import './App.css';
-import { SyncSettings } from '@/services/types';
+import { SyncMode, SyncSettings, WebDavSettings, WebDavTestResult } from '@/services/types';
 import {
+  clearWebDavCursors,
   getLastSyncTimestamp,
   getPendingQueue,
   getSettings,
+  isValidWebDavSyncPath,
+  isWebDavConfigured,
   saveSettings,
+  setLastSyncTimestamp,
 } from '@/services/storage';
 import { checkHealth, loginUser, registerUser } from '@/services/api';
 import {
@@ -28,8 +32,17 @@ import {
   AlertCircle,
   Activity,
   RotateCcw,
-  Globe,
+  Cloud,
+  Wifi,
 } from 'lucide-react';
+
+function getWebDavHostname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname || rawUrl;
+  } catch {
+    return rawUrl || '—';
+  }
+}
 
 export default function App() {
   const [settings, setSettings] = useState<SyncSettings | null>(null);
@@ -40,18 +53,25 @@ export default function App() {
   const [statusMsg, setStatusMsg] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [language, setLanguage] = useState<Language>('vi');
 
-  // Auth form states
+  // Mode & Auth/WebDAV form states
+  const [selectedMode, setSelectedMode] = useState<SyncMode>('backend');
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [serverUrl, setServerUrl] = useState('http://localhost:5000');
   const [deviceName, setDeviceName] = useState('');
 
+  const [webdavUrl, setWebdavUrl] = useState('');
+  const [webdavUsername, setWebdavUsername] = useState('');
+  const [webdavPassword, setWebdavPassword] = useState('');
+  const [webdavSyncPath, setWebdavSyncPath] = useState('/browsersync');
+  const [isTestingWebdav, setIsTestingWebdav] = useState(false);
+
   // UI Tabs for logged in view: 'status' | 'settings'
   const [activeTab, setActiveTab] = useState<'status' | 'settings'>('status');
   const [, startTransition] = useTransition();
+  const healthCheckSeqRef = useRef(0);
 
-  // Helper for translations
   const t = useCallback(
     (key: TranslationKey, params?: Record<string, string | number>) => {
       return getTranslation(language, key, params);
@@ -59,36 +79,83 @@ export default function App() {
     [language]
   );
 
-  // Vercel Best Practice (async-parallel): Parallelize independent async reads
-  const loadAll = useCallback(async () => {
-    const [s, queue, lastSync, storedLang] = await Promise.all([
-      getSettings(),
-      getPendingQueue(),
-      getLastSyncTimestamp(),
-      getStoredLanguage(),
-    ]);
-
-    startTransition(() => {
-      setSettings(s);
-      setServerUrl(s.serverUrl);
-      setDeviceName(s.deviceName);
-      setPendingCount(queue.length);
-      setLastSyncTime(lastSync);
-      setLanguage(storedLang);
-    });
-
-    // Check server health non-blocking
-    if (s.serverUrl) {
-      checkHealth(s.serverUrl).then((isUp) => {
+  const checkBackendHealth = useCallback((url: string) => {
+    const seq = ++healthCheckSeqRef.current;
+    checkHealth(url).then((isUp) => {
+      if (seq === healthCheckSeqRef.current) {
         setServerOnline(isUp);
-      });
-    }
+      }
+    });
   }, []);
 
-  useEffect(() => {
-    loadAll();
+  const checkWebDavHealth = useCallback((override?: WebDavSettings) => {
+    const seq = ++healthCheckSeqRef.current;
+    chrome.runtime.sendMessage(
+      override
+        ? { type: 'TEST_WEBDAV_CONNECTION', webdav: override }
+        : { type: 'TEST_WEBDAV_CONNECTION' },
+      (res?: WebDavTestResult) => {
+        if (seq !== healthCheckSeqRef.current) return;
+        if (chrome.runtime.lastError) {
+          setServerOnline(false);
+          return;
+        }
+        setServerOnline(Boolean(res?.ok));
+      }
+    );
+  }, []);
 
-    // Vercel Best Practice (client-event-listeners): Deduplicated storage listener
+  const loadAll = useCallback(
+    async (options?: { showStoredError?: boolean }) => {
+      const [s, queue, lastSync, storedLang, statusData] = await Promise.all([
+        getSettings(),
+        getPendingQueue(),
+        getLastSyncTimestamp(),
+        getStoredLanguage(),
+        chrome.storage.local.get('browsersync_status'),
+      ]);
+
+      const storedStatus = statusData?.browsersync_status as
+        | { isSyncing?: boolean; lastSyncStatus?: string; lastError?: string }
+        | undefined;
+
+      startTransition(() => {
+        setSettings(s);
+        setSelectedMode(s.syncMode);
+        setServerUrl(s.serverUrl);
+        setDeviceName(s.deviceName);
+        setWebdavUrl(s.webdav.url);
+        setWebdavUsername(s.webdav.username);
+        setWebdavPassword(s.webdav.password);
+        setWebdavSyncPath(s.webdav.syncPath || '/browsersync');
+        setPendingCount(queue.length);
+        setLastSyncTime(lastSync);
+        setLanguage(storedLang);
+        setIsSyncing(Boolean(storedStatus?.isSyncing));
+        if (
+          options?.showStoredError &&
+          storedStatus?.lastSyncStatus === 'error' &&
+          storedStatus?.lastError
+        ) {
+          setStatusMsg({ type: 'error', text: String(storedStatus.lastError) });
+        }
+      });
+
+      setServerOnline(null);
+      if (s.syncMode === 'webdav') {
+        if (isWebDavConfigured(s)) {
+          checkWebDavHealth();
+        }
+      } else if (s.serverUrl) {
+        checkBackendHealth(s.serverUrl);
+      }
+    },
+    [checkBackendHealth, checkWebDavHealth]
+  );
+
+  useEffect(() => {
+    loadAll({ showStoredError: true });
+
     const listener = (changes: { [key: string]: chrome.storage.StorageChange }) => {
       if (changes.browsersync_pending_queue) {
         const arr = (changes.browsersync_pending_queue.newValue as any[]) || [];
@@ -115,18 +182,26 @@ export default function App() {
     return () => chrome.storage.onChanged.removeListener(listener);
   }, [loadAll]);
 
-  // Vercel Best Practice (js-early-exit): Early returns in handlers
+  const buildWebDavCandidate = (): WebDavSettings => ({
+    url: webdavUrl.trim(),
+    username: webdavUsername.trim(),
+    password: webdavPassword,
+    syncPath: webdavSyncPath.trim() || '/browsersync',
+  });
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setStatusMsg(null);
     try {
       const auth = await loginUser(serverUrl, username, password);
       const updated = await saveSettings({
+        syncMode: 'backend',
         token: auth.token,
         username: auth.username,
         serverUrl: serverUrl,
       });
       setSettings(updated);
+      setActiveTab('status');
       setStatusMsg({ type: 'success', text: t('welcomeBack', { username: auth.username }) });
       loadAll();
     } catch (err: any) {
@@ -140,11 +215,13 @@ export default function App() {
     try {
       const auth = await registerUser(serverUrl, username, password);
       const updated = await saveSettings({
+        syncMode: 'backend',
         token: auth.token,
         username: auth.username,
         serverUrl: serverUrl,
       });
       setSettings(updated);
+      setActiveTab('status');
       setStatusMsg({ type: 'success', text: t('registerSuccess', { username: auth.username }) });
       loadAll();
     } catch (err: any) {
@@ -152,9 +229,94 @@ export default function App() {
     }
   };
 
-  const handleLogout = async () => {
-    const updated = await saveSettings({ token: null, username: null });
-    setSettings(updated);
+  const validateWebDavCandidate = (candidate: WebDavSettings): string | null => {
+    if (!isValidWebDavSyncPath(candidate.syncPath)) {
+      return t('webdavInvalidPath');
+    }
+    if (!isWebDavConfigured({ webdav: candidate })) {
+      return t('webdavNotConfigured');
+    }
+    return null;
+  };
+
+  const resetCursorsIfWebDavTargetChanged = async (candidate: WebDavSettings) => {
+    if (!settings) return;
+    const prevUrl = settings.webdav.url.trim();
+    const prevPath = settings.webdav.syncPath.trim() || '/browsersync';
+    if (prevUrl !== candidate.url || prevPath !== candidate.syncPath) {
+      await Promise.all([clearWebDavCursors(), setLastSyncTimestamp(0)]);
+    }
+  };
+
+  const handleConnectWebDav = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStatusMsg(null);
+    const candidate = buildWebDavCandidate();
+    const validationErr = validateWebDavCandidate(candidate);
+    if (validationErr) {
+      setStatusMsg({ type: 'error', text: validationErr });
+      return;
+    }
+
+    try {
+      await resetCursorsIfWebDavTargetChanged(candidate);
+      const updated = await saveSettings({
+        syncMode: 'webdav',
+        webdav: candidate,
+      });
+      setSettings(updated);
+      setActiveTab('status');
+      setStatusMsg({ type: 'success', text: t('webdavConnectedSuccess') });
+      loadAll();
+    } catch (err: any) {
+      setStatusMsg({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleTestWebDav = () => {
+    const candidate = buildWebDavCandidate();
+    const validationErr = validateWebDavCandidate(candidate);
+    if (validationErr) {
+      setStatusMsg({ type: 'error', text: validationErr });
+      return;
+    }
+
+    setIsTestingWebdav(true);
+    setStatusMsg(null);
+    chrome.runtime.sendMessage(
+      { type: 'TEST_WEBDAV_CONNECTION', webdav: candidate },
+      (res?: WebDavTestResult) => {
+        setIsTestingWebdav(false);
+        if (chrome.runtime.lastError) {
+          setStatusMsg({
+            type: 'error',
+            text: chrome.runtime.lastError.message || t('connectionFailed'),
+          });
+          return;
+        }
+
+        const ok = Boolean(res?.ok);
+        if (settings?.syncMode === 'webdav') {
+          setServerOnline(ok);
+        }
+        setStatusMsg({
+          type: ok ? 'success' : 'error',
+          text: ok ? t('connectionSuccess') : res?.message || t('connectionFailed'),
+        });
+      }
+    );
+  };
+
+  const handleDisconnect = async () => {
+    if (settings?.syncMode === 'webdav') {
+      const updated = await saveSettings({ webdav: { password: '' } });
+      setSettings(updated);
+      setWebdavPassword('');
+    } else {
+      const updated = await saveSettings({ token: null, username: null });
+      setSettings(updated);
+    }
+    setServerOnline(null);
     setStatusMsg(null);
   };
 
@@ -162,13 +324,33 @@ export default function App() {
     e.preventDefault();
     setStatusMsg(null);
     try {
-      const updated = await saveSettings({
-        serverUrl: serverUrl,
-        deviceName: deviceName,
-      });
-      await setStoredLanguage(language);
-      setSettings(updated);
-      checkHealth(serverUrl).then(setServerOnline);
+      if (selectedMode === 'webdav') {
+        const candidate = buildWebDavCandidate();
+        const validationErr = validateWebDavCandidate(candidate);
+        if (validationErr) {
+          setStatusMsg({ type: 'error', text: validationErr });
+          return;
+        }
+
+        await resetCursorsIfWebDavTargetChanged(candidate);
+        const updated = await saveSettings({
+          syncMode: 'webdav',
+          deviceName,
+          webdav: candidate,
+        });
+        await setStoredLanguage(language);
+        setSettings(updated);
+        checkWebDavHealth(candidate);
+      } else {
+        const updated = await saveSettings({
+          syncMode: 'backend',
+          serverUrl,
+          deviceName,
+        });
+        await setStoredLanguage(language);
+        setSettings(updated);
+        checkBackendHealth(serverUrl);
+      }
       setStatusMsg({ type: 'success', text: t('settingsSaved') });
     } catch (err: any) {
       setStatusMsg({ type: 'error', text: err.message });
@@ -185,6 +367,13 @@ export default function App() {
     setStatusMsg(null);
     chrome.runtime.sendMessage({ type: 'TRIGGER_SYNC' }, (response) => {
       setIsSyncing(false);
+      if (chrome.runtime.lastError) {
+        setStatusMsg({
+          type: 'error',
+          text: chrome.runtime.lastError.message || t('syncFailed'),
+        });
+        return;
+      }
       if (response && response.success) {
         setStatusMsg({
           type: 'success',
@@ -206,6 +395,13 @@ export default function App() {
     setStatusMsg(null);
     chrome.runtime.sendMessage({ type: 'RESET_SYNC' }, (response) => {
       setIsSyncing(false);
+      if (chrome.runtime.lastError) {
+        setStatusMsg({
+          type: 'error',
+          text: chrome.runtime.lastError.message || t('syncFailed'),
+        });
+        return;
+      }
       if (response && response.success) {
         setStatusMsg({
           type: 'success',
@@ -231,6 +427,13 @@ export default function App() {
     });
   };
 
+  if (!settings) {
+    return <div className="popup-container" />;
+  }
+
+  const isConnected =
+    settings.syncMode === 'webdav' ? isWebDavConfigured(settings) : Boolean(settings.token);
+
   return (
     <div className="popup-container">
       {/* Header */}
@@ -239,15 +442,18 @@ export default function App() {
           <span className="header-title">{t('appName')}</span>
           <span className="header-badge">v{chrome.runtime?.getManifest?.()?.version || '0.0.1'}</span>
         </div>
-        {settings?.token ? (
-          <button className="btn-icon-logout" onClick={handleLogout} title={t('logoutButton')}>
+        {isConnected ? (
+          <button
+            className="btn-icon-logout"
+            onClick={handleDisconnect}
+            title={settings.syncMode === 'webdav' ? t('disconnectButton') : t('logoutButton')}
+          >
             <LogOut size={13} strokeWidth={1.75} />
-            <span>{t('logoutButton')}</span>
+            <span>{settings.syncMode === 'webdav' ? t('disconnectButton') : t('logoutButton')}</span>
           </button>
         ) : null}
       </header>
 
-      {/* Vercel Best Practice (rendering-conditional-render): Use ternary for conditionals */}
       {statusMsg ? (
         <div className={`alert alert-${statusMsg.type}`}>
           {statusMsg.type === 'success' ? (
@@ -259,78 +465,171 @@ export default function App() {
         </div>
       ) : null}
 
-      {/* NOT LOGGED IN: Login / Register Form */}
-      {!settings?.token ? (
+      {!isConnected ? (
         <>
+          {/* Mode Switcher */}
           <div className="tabs">
             <button
-              className={`tab-btn ${authMode === 'login' ? 'active' : ''}`}
+              type="button"
+              className={`tab-btn ${selectedMode === 'backend' ? 'active' : ''}`}
               onClick={() => {
-                setAuthMode('login');
+                setSelectedMode('backend');
                 setStatusMsg(null);
               }}
             >
-              {t('loginTab')}
+              <Server size={13} strokeWidth={1.75} />
+              <span>{t('modeBackend')}</span>
             </button>
             <button
-              className={`tab-btn ${authMode === 'register' ? 'active' : ''}`}
+              type="button"
+              className={`tab-btn ${selectedMode === 'webdav' ? 'active' : ''}`}
               onClick={() => {
-                setAuthMode('register');
+                setSelectedMode('webdav');
                 setStatusMsg(null);
               }}
             >
-              {t('registerTab')}
+              <Cloud size={13} strokeWidth={1.75} />
+              <span>{t('modeWebdav')}</span>
             </button>
           </div>
 
-          <form
-            onSubmit={authMode === 'login' ? handleLogin : handleRegister}
-            style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
-          >
-            <div className="form-group">
-              <label>{t('serverUrlLabel')}</label>
-              <input
-                className="form-input"
-                value={serverUrl}
-                onChange={(e) => setServerUrl(e.target.value)}
-                placeholder={t('serverUrlPlaceholder')}
-                required
-              />
-            </div>
+          {selectedMode === 'backend' ? (
+            <>
+              <div className="tabs">
+                <button
+                  type="button"
+                  className={`tab-btn ${authMode === 'login' ? 'active' : ''}`}
+                  onClick={() => {
+                    setAuthMode('login');
+                    setStatusMsg(null);
+                  }}
+                >
+                  {t('loginTab')}
+                </button>
+                <button
+                  type="button"
+                  className={`tab-btn ${authMode === 'register' ? 'active' : ''}`}
+                  onClick={() => {
+                    setAuthMode('register');
+                    setStatusMsg(null);
+                  }}
+                >
+                  {t('registerTab')}
+                </button>
+              </div>
 
-            <div className="form-group">
-              <label>{t('usernameLabel')}</label>
-              <input
-                className="form-input"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder={t('usernamePlaceholder')}
-                required
-              />
-            </div>
+              <form
+                onSubmit={authMode === 'login' ? handleLogin : handleRegister}
+                className="form-stack"
+              >
+                <div className="form-group">
+                  <label>{t('serverUrlLabel')}</label>
+                  <input
+                    className="form-input"
+                    value={serverUrl}
+                    onChange={(e) => setServerUrl(e.target.value)}
+                    placeholder={t('serverUrlPlaceholder')}
+                    required
+                  />
+                </div>
 
-            <div className="form-group">
-              <label>{t('passwordLabel')}</label>
-              <input
-                className="form-input"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={t('passwordPlaceholder')}
-                required
-              />
-            </div>
+                <div className="form-group">
+                  <label>{t('usernameLabel')}</label>
+                  <input
+                    className="form-input"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder={t('usernamePlaceholder')}
+                    required
+                  />
+                </div>
 
-            <button type="submit" className="btn btn-primary" style={{ marginTop: '4px' }}>
-              {authMode === 'login' ? t('loginButton') : t('registerButton')}
-            </button>
-          </form>
+                <div className="form-group">
+                  <label>{t('passwordLabel')}</label>
+                  <input
+                    className="form-input"
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder={t('passwordPlaceholder')}
+                    required
+                  />
+                </div>
+
+                <button type="submit" className="btn btn-primary" style={{ marginTop: '4px' }}>
+                  {authMode === 'login' ? t('loginButton') : t('registerButton')}
+                </button>
+              </form>
+            </>
+          ) : (
+            <form onSubmit={handleConnectWebDav} className="form-stack">
+              <div className="form-group">
+                <label>{t('webdavUrl')}</label>
+                <input
+                  className="form-input"
+                  value={webdavUrl}
+                  onChange={(e) => setWebdavUrl(e.target.value)}
+                  placeholder={t('webdavUrlPlaceholder')}
+                  required
+                />
+              </div>
+
+              <div className="form-group">
+                <label>{t('webdavUser')}</label>
+                <input
+                  className="form-input"
+                  value={webdavUsername}
+                  onChange={(e) => setWebdavUsername(e.target.value)}
+                  placeholder={t('webdavUserPlaceholder')}
+                  required
+                />
+              </div>
+
+              <div className="form-group">
+                <label>{t('webdavPass')}</label>
+                <input
+                  className="form-input"
+                  type="password"
+                  value={webdavPassword}
+                  onChange={(e) => setWebdavPassword(e.target.value)}
+                  placeholder={t('webdavPassPlaceholder')}
+                  required
+                />
+                <span className="form-hint">{t('webdavPassHint')}</span>
+              </div>
+
+              <div className="form-group">
+                <label>{t('webdavPath')}</label>
+                <input
+                  className="form-input"
+                  value={webdavSyncPath}
+                  onChange={(e) => setWebdavSyncPath(e.target.value)}
+                  placeholder={t('webdavPathPlaceholder')}
+                />
+              </div>
+
+              <div className="actions-row" style={{ marginTop: '4px' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleTestWebDav}
+                  disabled={isTestingWebdav}
+                >
+                  <Wifi size={13} strokeWidth={1.75} />
+                  <span>{isTestingWebdav ? t('testing') : t('testConnection')}</span>
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={isTestingWebdav}>
+                  {t('connectWebdavButton')}
+                </button>
+              </div>
+            </form>
+          )}
         </>
       ) : (
-        /* LOGGED IN VIEW */
         <>
           <div className="tabs">
             <button
+              type="button"
               className={`tab-btn ${activeTab === 'status' ? 'active' : ''}`}
               onClick={() => setActiveTab('status')}
             >
@@ -338,8 +637,18 @@ export default function App() {
               <span>{t('statusTab')}</span>
             </button>
             <button
+              type="button"
               className={`tab-btn ${activeTab === 'settings' ? 'active' : ''}`}
-              onClick={() => setActiveTab('settings')}
+              onClick={() => {
+                setSelectedMode(settings.syncMode);
+                setServerUrl(settings.serverUrl);
+                setDeviceName(settings.deviceName);
+                setWebdavUrl(settings.webdav.url);
+                setWebdavUsername(settings.webdav.username);
+                setWebdavPassword(settings.webdav.password);
+                setWebdavSyncPath(settings.webdav.syncPath || '/browsersync');
+                setActiveTab('settings');
+              }}
             >
               <Sliders size={13} strokeWidth={1.75} />
               <span>{t('settingsTab')}</span>
@@ -351,11 +660,40 @@ export default function App() {
               <div className="status-card">
                 <div className="status-row">
                   <span className="status-label">
-                    <User size={14} strokeWidth={1.75} />
-                    <span>{t('account')}</span>
+                    {settings.syncMode === 'webdav' ? (
+                      <Cloud size={14} strokeWidth={1.75} />
+                    ) : (
+                      <Server size={14} strokeWidth={1.75} />
+                    )}
+                    <span>{t('syncMethod')}</span>
                   </span>
-                  <span className="status-val">{settings.username}</span>
+                  <span className="status-val">
+                    {settings.syncMode === 'webdav' ? t('modeWebdav') : t('modeBackend')}
+                  </span>
                 </div>
+
+                {settings.syncMode === 'webdav' ? (
+                  <div className="status-row">
+                    <span className="status-label">
+                      <Cloud size={14} strokeWidth={1.75} />
+                      <span>{t('webdavHost')}</span>
+                    </span>
+                    <span
+                      className="status-val status-val-truncate"
+                      title={settings.webdav.url}
+                    >
+                      {getWebDavHostname(settings.webdav.url)}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="status-row">
+                    <span className="status-label">
+                      <User size={14} strokeWidth={1.75} />
+                      <span>{t('account')}</span>
+                    </span>
+                    <span className="status-val">{settings.username}</span>
+                  </div>
+                )}
 
                 <div className="status-row">
                   <span className="status-label">
@@ -367,7 +705,7 @@ export default function App() {
 
                 <div className="status-row">
                   <span className="status-label">
-                    <Server size={14} strokeWidth={1.75} />
+                    <Wifi size={14} strokeWidth={1.75} />
                     <span>{t('server')}</span>
                   </span>
                   <span className="status-val">
@@ -431,10 +769,35 @@ export default function App() {
               </div>
             </>
           ) : (
-            <form
-              onSubmit={handleSaveSettings}
-              style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
-            >
+            <form onSubmit={handleSaveSettings} className="form-stack">
+              <div className="form-group">
+                <label>{t('syncMode')}</label>
+                <div className="tabs" style={{ background: 'var(--bg-input)' }}>
+                  <button
+                    type="button"
+                    className={`tab-btn ${selectedMode === 'backend' ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedMode('backend');
+                      setStatusMsg(null);
+                    }}
+                  >
+                    <Server size={13} strokeWidth={1.75} />
+                    <span>{t('modeBackend')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`tab-btn ${selectedMode === 'webdav' ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedMode('webdav');
+                      setStatusMsg(null);
+                    }}
+                  >
+                    <Cloud size={13} strokeWidth={1.75} />
+                    <span>{t('modeWebdav')}</span>
+                  </button>
+                </div>
+              </div>
+
               <div className="form-group">
                 <label>{t('deviceNameLabel')}</label>
                 <input
@@ -446,16 +809,75 @@ export default function App() {
                 />
               </div>
 
-              <div className="form-group">
-                <label>{t('serverUrlLabel')}</label>
-                <input
-                  className="form-input"
-                  value={serverUrl}
-                  onChange={(e) => setServerUrl(e.target.value)}
-                  placeholder={t('serverUrlPlaceholder')}
-                  required
-                />
-              </div>
+              {selectedMode === 'backend' ? (
+                <div className="form-group">
+                  <label>{t('serverUrlLabel')}</label>
+                  <input
+                    className="form-input"
+                    value={serverUrl}
+                    onChange={(e) => setServerUrl(e.target.value)}
+                    placeholder={t('serverUrlPlaceholder')}
+                    required
+                  />
+                </div>
+              ) : (
+                <>
+                  <div className="form-group">
+                    <label>{t('webdavUrl')}</label>
+                    <input
+                      className="form-input"
+                      value={webdavUrl}
+                      onChange={(e) => setWebdavUrl(e.target.value)}
+                      placeholder={t('webdavUrlPlaceholder')}
+                      required
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label>{t('webdavUser')}</label>
+                    <input
+                      className="form-input"
+                      value={webdavUsername}
+                      onChange={(e) => setWebdavUsername(e.target.value)}
+                      placeholder={t('webdavUserPlaceholder')}
+                      required
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label>{t('webdavPass')}</label>
+                    <input
+                      className="form-input"
+                      type="password"
+                      value={webdavPassword}
+                      onChange={(e) => setWebdavPassword(e.target.value)}
+                      placeholder={t('webdavPassPlaceholder')}
+                      required
+                    />
+                    <span className="form-hint">{t('webdavPassHint')}</span>
+                  </div>
+
+                  <div className="form-group">
+                    <label>{t('webdavPath')}</label>
+                    <input
+                      className="form-input"
+                      value={webdavSyncPath}
+                      onChange={(e) => setWebdavSyncPath(e.target.value)}
+                      placeholder={t('webdavPathPlaceholder')}
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={handleTestWebDav}
+                    disabled={isTestingWebdav}
+                  >
+                    <Wifi size={13} strokeWidth={1.75} />
+                    <span>{isTestingWebdav ? t('testing') : t('testConnection')}</span>
+                  </button>
+                </>
+              )}
 
               <div className="form-group">
                 <label>{t('languageLabel')}</label>

@@ -6,6 +6,9 @@
     "types": [
       "chrome"
     ]
-  }
-  
+  },
+  "exclude": [
+    ".output",
+    "**/*.test.ts"
+  ]
 }

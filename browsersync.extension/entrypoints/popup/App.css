@@ -140,6 +140,7 @@ body {
   padding: 5px 8px;
   cursor: pointer;
   border-radius: 4px;
+  white-space: nowrap;
   transition: all 0.15s ease;
 }
 
@@ -190,6 +191,15 @@ body {
   gap: 5px;
 }
 
+.status-val-truncate {
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  text-align: right;
+}
+
 /* Indicator Dots */
 .status-dot {
   width: 6px;
@@ -219,6 +229,9 @@ body {
 
 .actions-row .btn {
   flex: 1;
+  padding: 8px 8px;
+  gap: 5px;
+  white-space: nowrap;
 }
 
 .btn {
@@ -266,6 +279,18 @@ body {
 }
 
 /* Form Groups & Inputs */
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.form-hint {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--text-tertiary);
+}
+
 .form-group {
   display: flex;
   flex-direction: column;
