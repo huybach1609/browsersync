@@ -48,3 +48,6 @@ appsettings.Development.json
 # AI / Assistant Local Cache
 .codex/
 .impeccable/
+
+# Local Plans
+plans/
